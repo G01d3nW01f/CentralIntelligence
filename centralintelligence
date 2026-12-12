@@ -1,0 +1,347 @@
+#!/usr/bin/env bash                                                                                     
+#                                                                                                       
+# CentralIntelligence - Passive domain OSINT collector                                                  
+# For Kali Linux / Debian                                                                               
+#                                                                                                       
+# Default mode is passive collection. --active-http enables HTTP probing                                
+# of discovered hosts. Only use active checks on systems you own or are                                 
+# explicitly authorized to assess.                                                                      
+#                                                                                                       
+set -Eeuo pipefail                                                                                      
+IFS=$'\n\t'                                                                                             
+umask 077                                                                                               
+                                                                                                        
+VERSION="1.0.0"                                                                                         
+DOMAIN=""                                                                                               
+OUTDIR=""                                                                                               
+ACTIVE_HTTP=0                                                                                           
+ACTIVE_SCAN=0                                                                                           
+NUCLEI_RATE="${CI_NUCLEI_RATE:-5}"                                                                      
+NUCLEI_CONCURRENCY="${CI_NUCLEI_CONCURRENCY:-10}"                                                       
+MAX_RUNTIME="${CI_TIMEOUT:-900}"                                                                        
+                                                                                                        
+usage() {                                                                                               
+  cat <<'EOF'                                                                                           
+CentralIntelligence - automated domain OSINT                                                            
+                                                                                                        
+Usage:                                                                                                  
+  ./CentralIntelligence.sh -d example.com [options]                                                     
+                                                                                                        
+Options:                                                                                                
+  -d, --domain DOMAIN      Target domain (required)                                                     
+  -o, --out DIR            Output directory (default: ./CentralIntelligence_<domain>_<timestamp>)       
+      --active-http        Enable httpx HTTP probing only                                               
+      --active-scan         Enable httpx followed by Nuclei template scanning                           
+      --nuclei-rate N       Nuclei requests per second (default: 5)                                     
+      --nuclei-concurrency N  Nuclei concurrent templates (default: 10)                                 
+      --timeout SECONDS    Per-command timeout (default: 900)                                           
+  -h, --help               Show this help                                                               
+  -V, --version            Show version                                                                 
+                                                                                                        
+Examples:                                                                                               
+  ./CentralIntelligence.sh -d example.com                                                               
+  ./CentralIntelligence.sh -d example.com --active-http                                                 
+  ./CentralIntelligence.sh -d example.com --active-scan                                                 
+  ./CentralIntelligence.sh -d example.com -o ./results/example                                          
+                                                                                                        
+Default collection is passive. Do not use against domains without authorization.                        
+EOF                                                                                                     
+}                                                                                                       
+                                                                                                        
+log()  { printf '[%s] %s\n' "$(date '+%F %T')" "$*"; }                                                  
+warn() { printf '[%s] [WARN] %s\n' "$(date '+%F %T')" "$*" >&2; }                                       
+die()  { printf '[%s] [ERROR] %s\n' "$(date '+%F %T')" "$*" >&2; exit 1; }                              
+                                                                                                        
+while (($#)); do                                                                                        
+  case "$1" in                                                                                          
+    -d|--domain) [[ $# -ge 2 ]] || die "Missing domain"; DOMAIN="$2"; shift 2 ;;                        
+    -o|--out) [[ $# -ge 2 ]] || die "Missing output directory"; OUTDIR="$2"; shift 2 ;;                 
+    --active-http) ACTIVE_HTTP=1; shift ;;                                                              
+    --active-scan) ACTIVE_HTTP=1; ACTIVE_SCAN=1; shift ;;                                               
+    --nuclei-rate) [[ $# -ge 2 ]] || die "Missing Nuclei rate"; NUCLEI_RATE="$2"; shift 2 ;;            
+    --nuclei-concurrency) [[ $# -ge 2 ]] || die "Missing Nuclei concurrency"; NUCLEI_CONCURRENCY="$2"; shift 2 ;;                                                                                               
+    --timeout) [[ $# -ge 2 ]] || die "Missing timeout"; MAX_RUNTIME="$2"; shift 2 ;;                    
+    -h|--help) usage; exit 0 ;;                                                                         
+    -V|--version) echo "CentralIntelligence $VERSION"; exit 0 ;;                                        
+    *) die "Unknown option: $1 (use --help)" ;;                                                         
+  esac                                                                                                  
+done                                                                                                    
+                                                                                                        
+[[ -n "$DOMAIN" ]] || { usage; die "A target domain is required"; }                                     
+DOMAIN="${DOMAIN,,}"                                                                                    
+DOMAIN="${DOMAIN%.}"                                                                                    
+                                                                                                        
+# Validate a DNS hostname, not a URL, IP address, or wildcard.                                          
+[[ "$DOMAIN" =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$ ]] \                               
+  || die "Invalid domain: $DOMAIN. Supply a hostname such as example.com, not a URL."                   
+                                                                                                        
+[[ "$MAX_RUNTIME" =~ ^[0-9]+$ ]] || die "--timeout must be an integer"                                  
+(( MAX_RUNTIME > 0 )) || die "--timeout must be greater than zero"                                      
+[[ "$NUCLEI_RATE" =~ ^[0-9]+$ ]] && (( NUCLEI_RATE > 0 )) || die "--nuclei-rate must be a positive integer"                                                                                                     
+[[ "$NUCLEI_CONCURRENCY" =~ ^[0-9]+$ ]] && (( NUCLEI_CONCURRENCY > 0 )) || die "--nuclei-concurrency must be a positive integer"                                                                                
+                                                                                                        
+STAMP="$(date '+%Y%m%d_%H%M%S')"                                                                        
+if [[ -z "$OUTDIR" ]]; then                                                                             
+  OUTDIR="./CentralIntelligence_${DOMAIN}_${STAMP}"                                                     
+fi                                                                                                      
+                                                                                                        
+mkdir -p "$OUTDIR"/{metadata,dns,whois,subdomains,web,mail,logs,reports}                                
+OUTDIR="$(cd "$OUTDIR" && pwd)"                                                                         
+LOGFILE="$OUTDIR/logs/run.log"                                                                          
+exec > >(tee -a "$LOGFILE") 2>&1                                                                        
+                                                                                                        
+# Prefer timeout(1), but keep the script usable if coreutils is incomplete.                             
+run_cmd() {                                                                                             
+  local label="$1"; shift                                                                               
+  local outfile="$1"; shift                                                                             
+  log "Running: $label"                                                                                 
+  if command -v timeout >/dev/null 2>&1; then                                                           
+    timeout --signal=INT --kill-after=10 "$MAX_RUNTIME" "$@" >"$outfile" 2>"$outfile.stderr" \          
+      || warn "$label returned a non-zero status; see $outfile.stderr"                                  
+  else                                                                                                  
+    "$@" >"$outfile" 2>"$outfile.stderr" \                                                              
+      || warn "$label returned a non-zero status; see $outfile.stderr"                                  
+  fi                                                                                                    
+}                                                                                                       
+                                                                                                        
+has() { command -v "$1" >/dev/null 2>&1; }                                                              
+                                                                                                        
+{                                                                                                       
+  echo "CentralIntelligence $VERSION"                                                                   
+  echo "Target: $DOMAIN"                                                                                
+  echo "Started: $(date -Is)"                                                                           
+  echo "Output: $OUTDIR"                                                                                
+  echo "Active HTTP probing: $ACTIVE_HTTP"                                                              
+  echo "Nuclei scan: $ACTIVE_SCAN"                                                                      
+  echo "Nuclei rate/concurrency: $NUCLEI_RATE/$NUCLEI_CONCURRENCY"                                      
+  echo                                                                                                  
+  echo "Host: $(hostname 2>/dev/null || true)"                                                          
+  echo "User: $(id -un 2>/dev/null || true)"                                                            
+  echo "Kernel: $(uname -a 2>/dev/null || true)"                                                        
+  echo                                                                                                  
+  echo "Tool availability:"                                                                             
+  for t in dig whois curl jq python3 subfinder amass dnsx httpx gau; do                                 
+    if has "$t"; then printf '%-12s %s\n' "$t" "$(command -v "$t")"                                     
+    else printf '%-12s %s\n' "$t" "not found"; fi                                                       
+  done                                                                                                  
+} > "$OUTDIR/metadata/run-info.txt"                                                                     
+                                                                                                        
+log "CentralIntelligence $VERSION starting for $DOMAIN"                                                 
+log "Results directory: $OUTDIR"                                                                        
+                                                                                                        
+# Record target and scope.                                                                              
+cat > "$OUTDIR/metadata/scope.txt" <<EOF                                                                
+Target domain: $DOMAIN                                                                                  
+Collection mode: $([[ "$ACTIVE_SCAN" -eq 1 ]] && echo "Passive + HTTPX + Nuclei" || ([[ "$ACTIVE_HTTP" -eq 1 ]] && echo "Passive + HTTPX" || echo "Passive only"))                                              
+Started: $(date -Is)                                                                                    
+                                                                                                        
+Use only for domains and assets you own or are authorized to investigate.                               
+Subdomain discovery results may include third-party hosted services; treat them                         
+as leads for review, not as permission to scan or test those systems.                                   
+EOF                                                                                                     
+                                                                                                        
+# 1. WHOIS and RDAP                                                                                     
+if has whois; then                                                                                      
+  run_cmd "WHOIS" "$OUTDIR/whois/whois.txt" whois "$DOMAIN"                                             
+else                                                                                                    
+  warn "whois not installed; skipping WHOIS"                                                            
+fi                                                                                                      
+                                                                                                        
+if has curl && has jq; then                                                                             
+  run_cmd "RDAP" "$OUTDIR/whois/rdap.json" \                                                            
+    curl -fsSL --max-time 30 "https://rdap.org/domain/$DOMAIN"                                          
+  if jq empty "$OUTDIR/whois/rdap.json" 2>/dev/null; then                                               
+    jq '{ldhName, handle, status, events, nameservers, entities}' \                                     
+      "$OUTDIR/whois/rdap.json" > "$OUTDIR/whois/rdap-summary.json"                                     
+  fi                                                                                                    
+else                                                                                                    
+  warn "curl or jq missing; skipping RDAP"                                                              
+fi                                                                                                      
+                                                                                                        
+# 2. DNS records                                                                                        
+if has dig; then                                                                                        
+  for type in A AAAA MX NS SOA TXT CAA; do                                                              
+    run_cmd "DNS $type" "$OUTDIR/dns/${type}.txt" dig +time=3 +tries=1 +noall +answer "$DOMAIN" "$type" 
+  done                                                                                                  
+                                                                                                        
+  for name in "_dmarc.$DOMAIN" "_mta-sts.$DOMAIN" "_smtp._tls.$DOMAIN"; do                              
+    safe="${name//\//_}"                                                                                
+    run_cmd "DNS TXT $name" "$OUTDIR/mail/${safe}.txt" \                                                
+      dig +time=3 +tries=1 +noall +answer "$name" TXT                                                   
+  done                                                                                                  
+                                                                                                        
+  # Common DKIM selectors are only checked as a convenience; absence is inconclusive.                   
+  for selector in default selector1 selector2 google s1 s2 k1 mail; do                                  
+    run_cmd "DKIM $selector" "$OUTDIR/mail/dkim_${selector}.txt" \                                      
+      dig +time=3 +tries=1 +noall +answer "${selector}._domainkey.${DOMAIN}" TXT                        
+  done                                                                                                  
+                                                                                                        
+  # DNSSEC-related records                                                                              
+  run_cmd "DNSKEY" "$OUTDIR/dns/DNSKEY.txt" dig +dnssec +time=3 +tries=1 +noall +answer "$DOMAIN" DNSKEY
+  run_cmd "DS" "$OUTDIR/dns/DS.txt" dig +dnssec +time=3 +tries=1 +noall +answer "$DOMAIN" DS            
+else                                                                                                    
+  warn "dig not installed; skipping DNS collection"                                                     
+fi                                                                                                      
+                                                                                                        
+# 3. Certificate Transparency via crt.sh public endpoint                                                
+if has curl && has jq; then                                                                             
+  log "Querying crt.sh certificate transparency records"                                                
+  if curl -fsSL --max-time 60 --retry 1 \                                                               
+    "https://crt.sh/?q=%25.${DOMAIN}&output=json" \                                                     
+    -o "$OUTDIR/subdomains/crtsh.json" 2>"$OUTDIR/subdomains/crtsh.stderr"; then                        
+    jq -r '.[].name_value // empty' "$OUTDIR/subdomains/crtsh.json" 2>/dev/null \                       
+      | tr '\r' '\n' \                                                                                  
+      | sed 's/^\*\.//' \                                                                               
+      | tr '[:upper:]' '[:lower:]' \                                                                    
+      | sort -u > "$OUTDIR/subdomains/crtsh.txt" || true                                                
+  else                                                                                                  
+    warn "crt.sh query failed"                                                                          
+  fi                                                                                                    
+else                                                                                                    
+  warn "curl or jq missing; skipping crt.sh"                                                            
+fi                                                                                                      
+                                                                                                        
+# 4. Passive subdomain enumeration                                                                      
+if has subfinder; then                                                                                  
+  run_cmd "Subfinder passive enumeration" "$OUTDIR/subdomains/subfinder.txt" \                          
+    subfinder -silent -d "$DOMAIN" -all                                                                 
+else                                                                                                    
+  warn "subfinder not installed; skipping"                                                              
+fi                                                                                                      
+                                                                                                        
+if has amass; then                                                                                      
+  run_cmd "Amass passive enumeration" "$OUTDIR/subdomains/amass-passive.txt" \                          
+    amass enum -passive -d "$DOMAIN"                                                                    
+else                                                                                                    
+  warn "amass not installed; skipping"                                                                  
+fi                                                                                                      
+                                                                                                        
+# Merge candidate hostnames.                                                                            
+{                                                                                                       
+  printf '%s\n' "$DOMAIN"                                                                               
+  for f in "$OUTDIR"/subdomains/crtsh.txt \                                                             
+           "$OUTDIR"/subdomains/subfinder.txt \                                                         
+           "$OUTDIR"/subdomains/amass-passive.txt; do                                                   
+    [[ -f "$f" ]] && cat "$f"                                                                           
+  done                                                                                                  
+} | tr '[:upper:]' '[:lower:]' \                                                                        
+  | sed 's/^\*\.//; s/\.$//' \                                                                          
+  | grep -E "(^|\\.)${DOMAIN//./\\.}$" \                                                                
+  | sort -u > "$OUTDIR/subdomains/all-candidates.txt"                                                   
+                                                                                                        
+# 5. DNS resolution of discovered names                                                                 
+if has dnsx && [[ -s "$OUTDIR/subdomains/all-candidates.txt" ]]; then                                   
+  run_cmd "DNSx resolution" "$OUTDIR/subdomains/resolved.txt" \                                         
+    dnsx -silent -l "$OUTDIR/subdomains/all-candidates.txt" -a -aaaa -cname -resp                       
+elif ! has dnsx; then                                                                                   
+  warn "dnsx not installed; skipping resolution"                                                        
+fi                                                                                                      
+                                                                                                        
+# Preserve a hostname-only list for downstream tools.                                                   
+if [[ -s "$OUTDIR/subdomains/all-candidates.txt" ]]; then                                               
+  cp "$OUTDIR/subdomains/all-candidates.txt" "$OUTDIR/subdomains/hosts.txt"                             
+fi                                                                                                      
+                                                                                                        
+# 6. Historical URLs (public archive/index sources)                                                     
+if has gau; then                                                                                        
+  run_cmd "gau historical URLs" "$OUTDIR/web/gau-urls.txt" gau --subs "$DOMAIN"                         
+else                                                                                                    
+  warn "gau not installed; skipping historical URL collection"                                          
+fi                                                                                                      
+                                                                                                        
+# 7. Optional HTTPX probing. This sends requests to discovered hosts.                                   
+# Keep a URL-only output file for Nuclei; do not feed decorated httpx output to Nuclei.                 
+if [[ "$ACTIVE_HTTP" -eq 1 ]]; then                                                                     
+  if has httpx && [[ -s "$OUTDIR/subdomains/hosts.txt" ]]; then                                         
+    warn "HTTPX enabled: HTTP requests will be sent to discovered hosts."                               
+    run_cmd "HTTPX URL discovery" "$OUTDIR/web/httpx-urls.txt" \                                        
+      httpx -silent -l "$OUTDIR/subdomains/hosts.txt"                                                   
+    run_cmd "HTTPX metadata collection" "$OUTDIR/web/httpx-details.txt" \                               
+      httpx -silent -l "$OUTDIR/subdomains/hosts.txt" -status-code -title -tech-detect -follow-host-redirects                                                                                                   
+  else                                                                                                  
+    warn "httpx missing or no hosts available; skipping HTTP probing"                                   
+  fi                                                                                                    
+else                                                                                                    
+  log "HTTP probing skipped (passive-only mode). Use --active-http or --active-scan only with authorization."                                                                                                   
+fi                                                                                                      
+                                                                                                        
+# 8. Optional Nuclei scan. Targets are restricted to URLs that HTTPX confirmed.                         
+# Intrusive/high-impact template categories are excluded and request rate is limited.                   
+if [[ "$ACTIVE_SCAN" -eq 1 ]]; then                                                                     
+  if ! has nuclei; then                                                                                 
+    warn "nuclei not installed; skipping template scan"                                                 
+  elif [[ ! -s "$OUTDIR/web/httpx-urls.txt" ]]; then                                                    
+    warn "No HTTPX URLs found; Nuclei will not run"                                                     
+  else                                                                                                  
+    warn "NUCLEI enabled: template requests will be sent to HTTPX-confirmed URLs."                      
+    log "Nuclei rate=$NUCLEI_RATE req/s, concurrency=$NUCLEI_CONCURRENCY"                               
+    run_cmd "Nuclei template scan" "$OUTDIR/web/nuclei-findings.txt" \                                  
+      nuclei -as -silent -l "$OUTDIR/web/httpx-urls.txt" \                                              
+        -severity info,low,medium,high,critical \                                                       
+        -rl "$NUCLEI_RATE" -c "$NUCLEI_CONCURRENCY" -bs 5 \                                             
+        -stats                                                                                          
+  fi                                                                                                    
+else                                                                                                    
+  log "Nuclei skipped. Use --active-scan to run HTTPX followed by Nuclei."                              
+fi                                                                                                      
+                                                                                                        
+# 8. Basic counts and report                                                                            
+count_lines() {                                                                                         
+  local f="$1"                                                                                          
+  if [[ -s "$f" ]]; then wc -l < "$f" | tr -d ' '                                                       
+  else echo 0; fi                                                                                       
+}                                                                                                       
+                                                                                                        
+{                                                                                                       
+  echo "CentralIntelligence - OSINT Summary"                                                            
+  echo "==================================="                                                            
+  echo "Target: $DOMAIN"                                                                                
+  echo "Completed: $(date -Is)"                                                                         
+  echo                                                                                                  
+  echo "Collection mode: $([[ "$ACTIVE_HTTP" -eq 1 ]] && echo "Passive + HTTP probing" || echo "Passive only")"                                                                                                 
+  echo                                                                                                  
+  echo "Subdomain candidates: $(count_lines "$OUTDIR/subdomains/all-candidates.txt")"                   
+  echo "Resolved DNS result lines: $(count_lines "$OUTDIR/subdomains/resolved.txt")"                    
+  echo "crt.sh names: $(count_lines "$OUTDIR/subdomains/crtsh.txt")"                                    
+  echo "Subfinder lines: $(count_lines "$OUTDIR/subdomains/subfinder.txt")"                             
+  echo "Amass lines: $(count_lines "$OUTDIR/subdomains/amass-passive.txt")"                             
+  echo "Historical URLs: $(count_lines "$OUTDIR/web/gau-urls.txt")"                                     
+  echo "HTTPX URLs: $(count_lines "$OUTDIR/web/httpx-urls.txt")"                                        
+  echo "HTTPX detail results: $(count_lines "$OUTDIR/web/httpx-details.txt")"                           
+  echo "Nuclei findings: $(count_lines "$OUTDIR/web/nuclei-findings.txt")"                              
+  echo                                                                                                  
+  echo "Key files:"                                                                                     
+  echo "  DNS records:       $OUTDIR/dns/"                                                              
+  echo "  Mail records:      $OUTDIR/mail/"                                                             
+  echo "  WHOIS/RDAP:        $OUTDIR/whois/"                                                            
+  echo "  Subdomains:        $OUTDIR/subdomains/"                                                       
+  echo "  Historical URLs:   $OUTDIR/web/gau-urls.txt"                                                  
+  echo "  HTTPX URLs:        $OUTDIR/web/httpx-urls.txt"                                                
+  echo "  HTTPX details:     $OUTDIR/web/httpx-details.txt"                                             
+  echo "  Nuclei findings:   $OUTDIR/web/nuclei-findings.txt"                                           
+  echo "  Run log:           $OUTDIR/logs/run.log"                                                      
+  echo                                                                                                  
+  echo "Interpretation notes:"                                                                          
+  echo "  - A discovered hostname is not proof that the host is live or in scope."                      
+  echo "  - DNS resolution can be affected by wildcard DNS and transient records."                      
+  echo "  - CT and archive data can be stale or refer to third-party services."                         
+  echo "  - Common DKIM selector checks are not exhaustive."                                            
+  echo "  - Nuclei results require manual validation; templates can produce false positives."           
+  echo "  - Excluded Nuclei tags: dos, fuzz, bruteforce, intrusive."                                    
+} | tee "$OUTDIR/reports/summary.txt"                                                                   
+                                                                                                        
+# Machine-readable run manifest.                                                                        
+if has jq; then                                                                                         
+  jq -n \                                                                                               
+    --arg tool "CentralIntelligence" \                                                                  
+    --arg version "$VERSION" \                                                                          
+    --arg domain "$DOMAIN" \                                                                            
+    --arg completed "$(date -Is)" \                                                                     
+    --arg output "$OUTDIR" \                                                                            
+    --arg mode "$([[ "$ACTIVE_SCAN" -eq 1 ]] && echo "passive+httpx+nuclei" || ([[ "$ACTIVE_HTTP" -eq 1 ]] && echo "passive+httpx" || echo "passive"))" \                                                       
+    '{tool:$tool, version:$version, domain:$domain, completed:$completed, output:$output, mode:$mode}' \
+    > "$OUTDIR/reports/manifest.json"                                                                   
+fi                                                                                                      
+                                                                                                        
+log "Finished. Review: $OUTDIR/reports/summary.txt"                                                     
+log "All collected files are under: $OUTDIR"    
