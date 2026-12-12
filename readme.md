@@ -539,8 +539,4 @@ Automated Domain OSINT & Reconnaissance Tool.
 
 ---
 
-## License
 
-A license has not yet been specified.
-
-Add a `LICENSE` file to the repository before distributing the project under a particular open-source license.
