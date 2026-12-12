@@ -531,7 +531,6 @@ By using CentralIntelligence, you agree to comply with applicable laws, regulati
 
 ---
 
-## Author
 
 **CentralIntelligence**
 
